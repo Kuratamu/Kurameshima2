@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>ジャンプゲーム 完全ランダム＋クラシック</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background:#000; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+
+<script>
+const canvas = document.getElementById("gameCanvas");
+const ctx = canvas.getContext("2d");
+
+function resizeCanvas(){ canvas.width = window.innerWidth; canvas.height = window.innerHeight; }
+window.addEventListener("resize", resizeCanvas); resizeCanvas();
+
+// ==== localStorage セーフ読み ====
+let _lsOK = true; try{ localStorage.setItem('_t','1'); localStorage.removeItem('_t'); }catch(e){ _lsOK=false; }
+
+// ==== 難易度（タイトルのみ変更可）====
+// normal / hard / onimuzu / classic / allfly(準備中)
+let difficulty = (_lsOK && localStorage.getItem("difficulty")) || "normal";
+function cycleDifficulty(){
+  const order = ["normal","hard","onimuzu","classic","allfly"];
+  const i = order.indexOf(difficulty);
+  difficulty = order[(i+1)%order.length];
+  if (_lsOK) localStorage.setItem("difficulty", difficulty);
+}
+
+// ==== 難易度ごとのパラメータ ====
+// すべて「従来式：毎フレーム確率」でスポーン（クールダウンなし）
+function P(){
+  if (difficulty==="onimuzu"){ // 鬼ムズ：速い＆重いが、確率は上限で抑えてクリア可能に
+    return {
+      // 物理
+      jumpStrength:-13, gravityBase:0.9, gravityPerLevel:0.13,
+      // スポーン確率（完全ランダム）
+      spawnBase:0.024, spawnPerLevel:0.003, spawnClamp:0.055, // 上限5.5%
+      // 個体
+      obstacleBaseSpeed:7.2, obstacleLevelSpeedGain:0.7, wobble:true,
+      extraHMax:24,
+      // フライ
+      flyUsesInit:5, flyDuration:2000, flyRise:1.9,
+      // 進行
+      levelCap:11, levelStep:360,
+      // 当たり
+      hitboxPad:2
+    };
+  } else if (difficulty==="hard"){ // ハード：中間、黒障害物
+    return {
+      jumpStrength:-14, gravityBase:0.8, gravityPerLevel:0.11,
+      spawnBase:0.022, spawnPerLevel:0.0025, spawnClamp:0.050, // 上限5.0%
+      obstacleBaseSpeed:6.6, obstacleLevelSpeedGain:0.6, wobble:true,
+      extraHMax:22,
+      flyUsesInit:6, flyDuration:2500, flyRise:1.7,
+      levelCap:11, levelStep:420,
+      hitboxPad:4
+    };
+  } else if (difficulty==="classic"){ // クラシック：フライなし再現（積まない確率帯）
+    return {
+      jumpStrength:-15, gravityBase:0.6, gravityPerLevel:0.10,
+      spawnBase:0.018, spawnPerLevel:0.0018, spawnClamp:0.040, // 上限4.0%
+      obstacleBaseSpeed:6.0, obstacleLevelSpeedGain:0.5, wobble:false,
+      extraHMax:12, // 高さ控えめ
+      flyUsesInit:0, flyDuration:0, flyRise:0,
+      levelCap:10, levelStep:480,
+      hitboxPad:6
+    };
+  } else if (difficulty==="allfly"){ // 準備中プレースホルダー（開始不可）
+    return {
+      jumpStrength:-15, gravityBase:0.6, gravityPerLevel:0.10,
+      spawnBase:0.02, spawnPerLevel:0.002, spawnClamp:0.05,
+      obstacleBaseSpeed:6.0, obstacleLevelSpeedGain:0.5, wobble:false,
+      extraHMax:16,
+      flyUsesInit:999, flyDuration:4000, flyRise:2.0,
+      levelCap:10, levelStep:500,
+      hitboxPad:6
+    };
+  } else { // normal
+    return {
+      jumpStrength:-15, gravityBase:0.6, gravityPerLevel:0.10,
+      spawnBase:0.020, spawnPerLevel:0.0020, spawnClamp:0.045, // 上限4.5%
+      obstacleBaseSpeed:6.0, obstacleLevelSpeedGain:0.5, wobble:false,
+      extraHMax:18,
+      flyUsesInit:7, flyDuration:3000, flyRise:1.5,
+      levelCap:10, levelStep:500,
+      hitboxPad:6
+    };
+  }
+}
+
+const groundHeight = 100;
+const groundY = () => canvas.height - groundHeight;
+
+// ---- 状態 ----
+let player, obstacles, clouds, score, gameOver, highScore=0, level, cleared=false;
+let flying=false, flyUses=P().flyUsesInit, flyStartTime=0;
+let paused=false, gameStarted=false;
+
+function initGame(){
+  const pr = P();
+  player = { x:100, y:groundY()-50, width:50, height:50, vy:0, grounded:false, jumpCount:0 };
+  obstacles = [];
+  clouds = Array.from({length:5}, ()=>({
+    x: Math.random()*canvas.width,
+    y: Math.random()*(canvas.height/2),
+    width: 100+Math.random()*100,
+    height: 60,
+    speed: 0.5+Math.random()
+  }));
+  score=0; level=1; cleared=false; gameOver=false;
+  flying=false; flyUses=pr.flyUsesInit;
+}
+
+function goToTitle(){ paused=false; gameOver=false; cleared=false; gameStarted=false; obstacles=[]; flying=false; }
+
+// ---- 入力 ----
+canvas.addEventListener("touchstart", e=>{
+  const t=e.touches[0], x=t.clientX, y=t.clientY;
+
+  if (isPauseButton(x,y) && gameStarted && !gameOver && !cleared){ paused=!paused; return; }
+  if (isTitleButton(x,y) && gameStarted){ goToTitle(); return; }
+
+  if (!gameStarted){ // タイトル画面
+    if (isDifficultyButton(x,y)){ cycleDifficulty(); return; }
+    // AllFlyは準備中：スタート不可
+    if (difficulty==="allfly"){ showToast("AllFlyは準備中！別難易度を選んでね"); return; }
+  }
+
+  if (!paused && isJumpButton(x,y)) startOrJump();
+  else if (!paused && isFlyButton(x,y)) activateFly();
+});
+document.addEventListener("keydown", e=>{
+  if (!gameStarted && (e.key==='d'||e.key==='D')) cycleDifficulty();
+  if (e.code==='Space' && !paused) startOrJump();
+  if ((e.key==='p'||e.key==='P') && gameStarted && !gameOver && !cleared) paused=!paused;
+  if ((e.key==='t'||e.key==='T') && gameStarted) goToTitle();
+});
+
+// ---- ボタン・ヒットテスト ----
+function isJumpButton(x,y){ return pointInCircle(x,y, canvas.width-120, canvas.height/2+100, 80); }
+function isFlyButton(x,y){  return pointInCircle(x,y, canvas.width-120, canvas.height/2-50, 80); }
+function isPauseButton(x,y){ return x>=canvas.width-150 && x<=canvas.width-20 && y>=20 && y<=60; }
+function isTitleButton(x,y){ return x>=canvas.width-150 && x<=canvas.width-20 && y>=70 && y<=110; }
+
+// タイトルの難易度ボタン（幅広・中央）＋その下にスタート文言
+function diffBtnRect(){
+  const w = Math.min(520, canvas.width*0.92); // ←さらに広げた
+  const h = 62;
+  const x = (canvas.width - w)/2;
+  const y = canvas.height/2 + 40;
+  return {x,y,w,h};
+}
+function startLabelPos(){ const r=diffBtnRect(); return { x: canvas.width/2, y: r.y + r.h + 52 }; }
+
+function isDifficultyButton(x,y){ const r=diffBtnRect(); return x>=r.x && x<=r.x+r.w && y>=r.y && y<=r.y+r.h; }
+function pointInCircle(x,y,cx,cy,r){ const dx=x-cx, dy=y-cy; return dx*dx+dy*dy<=r*r; }
+
+// ---- ユーティリティ ----
+let toastTimer=0, toastMsg="";
+function showToast(msg){ toastMsg=msg; toastTimer=90; } // 約1.5秒
+function drawToast(){
+  if (toastTimer>0){
+    toastTimer--;
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, toastTimer/15);
+    ctx.fillStyle = "rgba(0,0,0,0.7)";
+    const w = Math.min(canvas.width*0.8, 520), h=44;
+    const x=(canvas.width-w)/2, y=canvas.height*0.15;
+    ctx.fillRect(x,y,w,h);
+    ctx.fillStyle="#fff"; ctx.font="20px sans-serif"; ctx.textAlign="center";
+    ctx.fillText(toastMsg, x+w/2, y+28);
+    ctx.restore();
+  }
+}
+
+// ---- ゲーム操作 ----
+function startOrJump(){
+  const pr = P();
+  if (!gameStarted){
+    if (difficulty==="allfly"){ showToast("AllFlyは準備中！"); return; }
+    gameStarted=true; initGame(); return;
+  }
+  if (gameOver || cleared){
+    if (score>highScore) highScore=score; initGame(); return;
+  }
+  if (player.jumpCount < (flying ? 0 : 2)){
+    player.vy = pr.jumpStrength - level*0.5;
+    player.grounded=false; player.jumpCount++;
+  }
+}
+
+function activateFly(){
+  const pr = P();
+  if (pr.flyUsesInit<=0) return; // クラシックは無効
+  if (flyUses>0 && gameStarted && !gameOver && !cleared){
+    flying=true; flyUses--; flyStartTime=Date.now();
+  }
+}
+
+// ---- 更新（完全ランダム湧き） ----
+function update(){
+  if (!gameStarted || gameOver || cleared || paused) return;
+
+  const pr = P();
+  level = Math.min(pr.levelCap, Math.floor(score/pr.levelStep)+1);
+  const gravity = pr.gravityBase + level*pr.gravityPerLevel;
+
+  // 物理
+  if (flying){
+    const elapsed=Date.now()-flyStartTime;
+    if (elapsed < pr.flyDuration){
+      player.y -= pr.flyRise + level*0.2;
+      const flyCeil = canvas.height/3;
+      if (player.y < flyCeil) player.y = flyCeil;
+      player.vy=0;
+    }else{ flying=false; player.jumpCount=0; }
+  }else{
+    player.vy += gravity; player.y += player.vy;
+    if (player.y >= groundY()-player.height){
+      player.y = groundY()-player.height; player.vy=0; player.grounded=true; player.jumpCount=0;
+    }
+  }
+
+  // 障害物移動＆当たり
+  obstacles.forEach(o=>{
+    if (o.wobble){ o.wobblePhase += 0.06 + level*0.004; const amp=5+level*1.0; o.y = groundY()-o.height - Math.sin(o.wobblePhase)*amp; }
+    o.x -= o.speed;
+    if (AABBhit(player,o,P().hitboxPad)) gameOver=true;
+  });
+  obstacles = obstacles.filter(o=>o.x+o.width>0);
+
+  // === スポーン（従来式：完全ランダム）===
+  let prob = pr.spawnBase + level*pr.spawnPerLevel;
+  if (pr.spawnClamp) prob = Math.min(prob, pr.spawnClamp);
+  if (Math.random() < prob) spawnObstacle();
+
+  score++;
+  if (level >= pr.levelCap) cleared = true;
+}
+
+function AABBhit(pl, ob, pad){
+  const px=pl.x+pad, py=pl.y+pad, pw=pl.width-pad*2, ph=pl.height-pad*2;
+  return (px < ob.x+ob.width && px+pw > ob.x && py < ob.y+ob.height && py+ph > ob.y);
+}
+
+// ---- 描画 ----
+function draw(){
+  // 背景色（難易度別）
+  const bg =
+    (difficulty==="onimuzu") ? "#ffcccc" :
+    (difficulty==="hard")    ? "#ffe5cc" :
+    (difficulty==="classic") ? "#e6ffcc" :
+    (difficulty==="allfly")  ? "#dde6ff" :
+                               "#ccf5ff";
+  ctx.fillStyle=bg; ctx.fillRect(0,0,canvas.width,canvas.height);
+
+  // 雲
+  ctx.fillStyle="#fff";
+  if (!clouds) clouds=[];
+  clouds.forEach(cloud=>{
+    cloud.x -= cloud.speed*0.2;
+    if (cloud.x + cloud.width < 0){ cloud.x = canvas.width + cloud.width; cloud.y = Math.random()*(canvas.height/2); }
+    ctx.beginPath(); ctx.ellipse(cloud.x,cloud.y,cloud.width/2,cloud.height/2,0,0,Math.PI*2); ctx.fill();
+  });
+
+  // 地面
+  ctx.fillStyle="#555"; ctx.fillRect(0, groundY(), canvas.width, groundHeight);
+
+  if (gameStarted){
+    // プレイヤー
+    ctx.fillStyle =
+      (difficulty==="onimuzu") ? "#1db954" :
+      (difficulty==="hard")    ? "#00b07a" :
+      (difficulty==="classic") ? "#00c06a" :
+      (difficulty==="allfly")  ? "#3a78ff" :
+                                 "#00cc66";
+    ctx.fillRect(player.x, player.y, player.width, player.height);
+    if (flying) drawWings(player.x, player.y);
+
+    // 障害物（ハード/鬼は黒）
+    ctx.fillStyle = (difficulty==="hard" || difficulty==="onimuzu") ? "#000" : "#f55";
+    obstacles.forEach(o=> ctx.fillRect(o.x,o.y,o.width,o.height));
+
+    // HUD
+    ctx.fillStyle="#000"; ctx.font="26px sans-serif"; ctx.textAlign="left";
+    ctx.fillText("スコア: "+score, 10, 40);
+    ctx.fillText("サイコウ: "+highScore, 10, 80);
+    ctx.fillText("レベル: "+level, 10, 120);
+
+    // 上：一時停止
+    ctx.fillStyle="orange"; ctx.fillRect(canvas.width-150,20,130,40);
+    ctx.fillStyle="#fff"; ctx.font="20px sans-serif"; ctx.textAlign="center";
+    ctx.fillText(paused?"再開":"一時停止", canvas.width-85, 48);
+    // その下：タイトルへ
+    ctx.fillStyle="#555"; ctx.fillRect(canvas.width-150,70,130,40);
+    ctx.fillStyle="#fff"; ctx.font="18px sans-serif";
+    ctx.fillText("タイトルへ", canvas.width-85, 98);
+    ctx.textAlign="left";
+
+    if (paused){
+      ctx.fillStyle="rgba(0,0,0,0.6)"; ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.fillStyle="#fff"; ctx.font="50px sans-serif"; ctx.textAlign="center";
+      ctx.fillText("一時停止中", canvas.width/2, canvas.height/2);
+      ctx.textAlign="left";
+    }
+    if (gameOver){
+      ctx.fillStyle="#000"; ctx.font="50px sans-serif"; ctx.textAlign="center";
+      ctx.fillText("ゲームオーバー", canvas.width/2, canvas.height/2);
+      ctx.textAlign="left";
+    }
+    if (cleared){
+      ctx.fillStyle="#000"; ctx.font="50px sans-serif"; ctx.textAlign="center";
+      ctx.fillText("クリア！", canvas.width/2, canvas.height/2);
+      ctx.textAlign="left";
+    }
+
+  }else{
+    // タイトル
+    ctx.fillStyle="#000"; ctx.font="60px sans-serif"; ctx.textAlign="center";
+    ctx.fillText("ジャンプゲーム", canvas.width/2, canvas.height/2 - 80);
+
+    // 難易度ボタン（横幅さらに拡張）
+    drawDifficultyToggle();
+
+    // スタート文言（難易度ボタンの下・中央）
+    const p = startLabelPos();
+    ctx.font="24px sans-serif"; ctx.fillStyle="#333";
+    const startText = (difficulty==="allfly") ? "（AllFlyは準備中です）" : "タップ or スペースキーでスタート";
+    ctx.fillText(startText, p.x, p.y);
+    ctx.textAlign="left";
+  }
+
+  // 右側ボタン（常時）
+  // フライなし難易度は0回表示
+  drawButton(canvas.width-120, canvas.height/2+100, 80, "red", "ジャンプ");
+  drawButton(canvas.width-120, canvas.height/2-50, 80, (P().flyUsesInit>0 ? "purple" : "#777"),
+             (P().flyUsesInit>0 ? "フライ" : "フライ無"), (P().flyUsesInit>0 ? flyUses : null));
+
+  // トースト
+  drawToast();
+}
+
+function drawButton(x,y,r,color,text,count=null){
+  ctx.fillStyle=color; ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle="white"; ctx.font="22px sans-serif"; ctx.textAlign="center";
+  ctx.fillText(text, x, y+8);
+  if (count!==null){ ctx.font="20px sans-serif"; ctx.fillText(String(count), x, y+35); }
+  ctx.textAlign="left";
+}
+function drawWings(x,y){
+  ctx.strokeStyle="#fff"; ctx.lineWidth=2; ctx.beginPath();
+  ctx.moveTo(x, y+10); ctx.bezierCurveTo(x-20,y-20, x-40,y+40, x, y+30);
+  ctx.moveTo(x+50, y+10); ctx.bezierCurveTo(x+70,y-20, x+90,y+40, x+50, y+30);
+  ctx.stroke();
+}
+function drawDifficultyToggle(){
+  const r=diffBtnRect();
+  const btnColor =
+    (difficulty==="onimuzu") ? "#d6002f" :
+    (difficulty==="hard")    ? "#ff8c3a" :
+    (difficulty==="classic") ? "#34b334" :
+    (difficulty==="allfly")  ? "#6a84ff" :
+                               "#0066ff";
+  ctx.fillStyle=btnColor; ctx.fillRect(r.x,r.y,r.w,r.h);
+  ctx.font="22px sans-serif"; ctx.fillStyle="#fff"; ctx.textAlign="center";
+  const label =
+    (difficulty==="onimuzu") ? "難易度: オニムズ（タップで切替）" :
+    (difficulty==="hard")    ? "難易度: ハード（タップで切替）" :
+    (difficulty==="classic") ? "難易度: クラシック（タップで切替）" :
+    (difficulty==="allfly")  ? "難易度: AllFly（準備中）" :
+                               "難易度: ふつう（タップで切替）";
+  ctx.fillText(label, r.x + r.w/2, r.y + 40);
+  ctx.textAlign="left";
+}
+
+// ---- スポーン（従来式）補助 ----
+function spawnObstacle(){
+  const pr = P();
+  const baseH=50;
+  const extraH = Math.floor(Math.random() * pr.extraHMax);
+  const h = baseH + extraH;
+  obstacles.push({
+    x: canvas.width,
+    y: groundY()-h,
+    width: 30, height: h,
+    speed: pr.obstacleBaseSpeed + level*pr.obstacleLevelSpeedGain,
+    wobble: pr.wobble && (Math.random()<0.45),
+    wobblePhase: Math.random()*Math.PI*2
+  });
+}
+
+// ---- ループ ----
+function gameLoop(){ update(); draw(); requestAnimationFrame(gameLoop); }
+initGame(); gameLoop();
+</script>
+</body>
+</html>
